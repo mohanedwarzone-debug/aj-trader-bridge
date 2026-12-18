@@ -22,18 +22,7 @@ const server = createServer(async (req, res) => {
     }));
   }
 
-  const key = process.env.BRIDGE_INGEST_KEY;
-
-  if (!key) {
-    res.writeHead(503);
-    return res.end(JSON.stringify({ error: "Not configured" }));
-  }
-
-  if (req.headers["x-bridge-key"] !== key) {
-    res.writeHead(401);
-    return res.end(JSON.stringify({ error: "Unauthorized" }));
-  }
-
+  // Public candle reading
   if (req.url.startsWith("/candles") && req.method === "GET") {
     const url = new URL(req.url, "http://localhost");
     const activeId = url.searchParams.get("active_id");
@@ -52,7 +41,20 @@ const server = createServer(async (req, res) => {
     }));
   }
 
+  // Protected candle ingestion
   if (req.url === "/bridge/candle" && req.method === "POST") {
+    const key = process.env.BRIDGE_INGEST_KEY;
+
+    if (!key) {
+      res.writeHead(503);
+      return res.end(JSON.stringify({ error: "Not configured" }));
+    }
+
+    if (req.headers["x-bridge-key"] !== key) {
+      res.writeHead(401);
+      return res.end(JSON.stringify({ error: "Unauthorized" }));
+    }
+
     try {
       let body = "";
 
@@ -85,6 +87,7 @@ const server = createServer(async (req, res) => {
       }
 
       const history = candles.get(pairKey);
+
       const existing = history.findIndex(
         item => item.id === candle.id && item.from === candle.from
       );
