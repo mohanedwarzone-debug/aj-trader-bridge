@@ -4,11 +4,17 @@ import { createServer } from "http";
 const candles = new Map();
 const MAX_CANDLES = 500;
 
+const CLOUDFLARE_URL =
+  "https://sweet-cloud-c941.aj-otc-bot.workers.dev/bridge/candle";
+
 const server = createServer(async (req, res) => {
   res.setHeader("Content-Type", "application/json");
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Bridge-Key");
+  res.setHeader(
+    "Access-Control-Allow-Headers",
+    "Content-Type, X-Bridge-Key"
+  );
 
   if (req.method === "OPTIONS") {
     res.writeHead(204);
@@ -43,16 +49,21 @@ const server = createServer(async (req, res) => {
 
   // Protected candle ingestion
   if (req.url === "/bridge/candle" && req.method === "POST") {
-    const key = process.env.BRIDGE_INGEST_KEY;
+    const incomingKey = process.env.BRIDGE_INGEST_KEY;
+    const outgoingKey = process.env.RENDER_TO_CF_KEY;
 
-    if (!key) {
+    if (!incomingKey || !outgoingKey) {
       res.writeHead(503);
-      return res.end(JSON.stringify({ error: "Not configured" }));
+      return res.end(JSON.stringify({
+        error: "Environment variables not configured"
+      }));
     }
 
-    if (req.headers["x-bridge-key"] !== key) {
+    if (req.headers["x-bridge-key"] !== incomingKey) {
       res.writeHead(401);
-      return res.end(JSON.stringify({ error: "Unauthorized" }));
+      return res.end(JSON.stringify({
+        error: "Unauthorized"
+      }));
     }
 
     try {
@@ -63,7 +74,9 @@ const server = createServer(async (req, res) => {
 
         if (body.length > 1000000) {
           res.writeHead(413);
-          return res.end(JSON.stringify({ error: "Too large" }));
+          return res.end(JSON.stringify({
+            error: "Too large"
+          }));
         }
       }
 
@@ -75,12 +88,19 @@ const server = createServer(async (req, res) => {
         !Number.isFinite(Number(candle.active_id)) ||
         !Number.isFinite(Number(candle.size)) ||
         !Number.isFinite(Number(candle.from)) ||
-        !Number.isFinite(Number(candle.close))
+        !Number.isFinite(Number(candle.to)) ||
+        !Number.isFinite(Number(candle.open)) ||
+        !Number.isFinite(Number(candle.close)) ||
+        !Number.isFinite(Number(candle.min)) ||
+        !Number.isFinite(Number(candle.max)) ||
+        candle.id === undefined ||
+        candle.id === null
       ) {
         throw new Error("Invalid candle");
       }
 
-      const pairKey = `${Number(candle.active_id)}_${Number(candle.size)}`;
+      const pairKey =
+        `${Number(candle.active_id)}_${Number(candle.size)}`;
 
       if (!candles.has(pairKey)) {
         candles.set(pairKey, []);
@@ -89,7 +109,8 @@ const server = createServer(async (req, res) => {
       const history = candles.get(pairKey);
 
       const existing = history.findIndex(
-        item => item.id === candle.id && item.from === candle.from
+        item => item.id === candle.id &&
+          item.from === candle.from
       );
 
       if (existing >= 0) {
@@ -102,23 +123,61 @@ const server = createServer(async (req, res) => {
         history.splice(0, history.length - MAX_CANDLES);
       }
 
-      console.log("Candle received:", pairKey);
+      // Forward candle to Cloudflare Worker
+      const cloudflareResponse = await fetch(CLOUDFLARE_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-AJ-Bridge-Key": outgoingKey
+        },
+        body: JSON.stringify(candle)
+      });
+
+      if (!cloudflareResponse.ok) {
+        const errorText = await cloudflareResponse.text();
+
+        console.error(
+          "Cloudflare rejected candle:",
+          cloudflareResponse.status,
+          errorText.slice(0, 500)
+        );
+
+        res.writeHead(502);
+        return res.end(JSON.stringify({
+          received: true,
+          saved: history.length,
+          forwarded: false,
+          cloudflare_status: cloudflareResponse.status
+        }));
+      }
+
+      console.log("Forwarded to Cloudflare:", pairKey);
 
       return res.end(JSON.stringify({
         received: true,
-        saved: history.length
+        saved: history.length,
+        forwarded: true
       }));
 
-    } catch {
+    } catch (error) {
+      console.error("Candle processing error:", error.message);
+
       res.writeHead(400);
-      return res.end(JSON.stringify({ error: "Invalid candle" }));
+      return res.end(JSON.stringify({
+        error: "Invalid candle or forwarding failure"
+      }));
     }
   }
 
   res.writeHead(404);
-  res.end(JSON.stringify({ error: "Not found" }));
+  res.end(JSON.stringify({
+    error: "Not found"
+  }));
 });
 
 server.listen(process.env.PORT || 3000, "0.0.0.0", () => {
-  console.log("Server running on port", process.env.PORT || 3000);
+  console.log(
+    "Server running on port",
+    process.env.PORT || 3000
+  );
 });
